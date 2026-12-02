@@ -19,22 +19,28 @@
     </PropertyGroup>
 
     <!-- ============================================================
-         「愚者」支持开关（2026-11-22）
+         「愚者」支持开关（2026-11-22 引入 / 2026-11-25 改默认）
 
          正式版（v0.111.x）没有愚者角色，相关类型（FoolArrows / SicEm 之外的
-         ChoFirm / Florescence / TheMagician / CardTag.Shoot…）都不存在。
-         所以愚者相关代码全部包在 `#if STS2_FOOL` 里，默认**不编译**。
+         ChoFirm / Florescence / TheMagician / CardTag.Shoot…）都不存在，
+         所以愚者相关代码全部包在 `#if STS2_FOOL` 里。
 
-         测试版（v0.113.x）构建时加参数：
-             dotnet build -p:FoolSupport=true
-         然后在正式版里这段代码会被编译进去。
+         ⚠️ 2026-11-23 起**只维护 beta 构建**（v0.113.x，见待办清单第十一轮
+            「方向调整：只做 beta」），所以默认值改为 true —— `dotnet build`、
+            build.ps1、编辑器任务产出的都是**含愚者**的完整构建。
+
+            漏加参数会丢掉整个愚者预览（弓箭 / 旋律 / 塔罗），2026-11-25 真实踩过。
+
+         只有做正式版（v0.111.x）兼容实验时才显式关掉：
+             dotnet build -p:FoolSupport=false
          ============================================================ -->
     <PropertyGroup>
-        <FoolSupport Condition="'$(FoolSupport)' == ''">false</FoolSupport>
+        <FoolSupport Condition="'$(FoolSupport)' == ''">true</FoolSupport>
         <DefineConstants Condition="'$(FoolSupport)' == 'true'">$(DefineConstants);STS2_FOOL</DefineConstants>
 
-        <!-- 正式版构建时愚者代码被 #if 掉，对应字段会变成"从未使用"。
-             这些警告在默认（无愚者）构建下没有意义，直接屏蔽。 -->
+        <!-- 无愚者构建（-p:FoolSupport=false）时愚者代码被 #if 掉，对应字段
+             会变成"从未使用"；这些警告在那种构建下没有意义，直接屏蔽。
+             默认（含愚者）构建不会走这个分支。 -->
         <NoWarn Condition="'$(FoolSupport)' != 'true'">$(NoWarn);CS0169;CS0414;CS0649</NoWarn>
     </PropertyGroup>
 

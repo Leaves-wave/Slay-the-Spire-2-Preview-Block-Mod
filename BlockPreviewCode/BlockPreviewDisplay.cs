@@ -1507,8 +1507,10 @@ public static class BlockPreviewDisplay
             return;
         }
 
-        // 选牌界面还开着时（_pendingSelectCard 非空），即使没开常驻也要显示
-        if ((IsPersistent() || _pendingSelectCard != null) && IsBarAlive())
+        // 拖牌结束后一律交回常驻刷新：
+        //   常驻开 → 完整分段；常驻关 → 紧凑（只有当前格挡 + -X）。
+        // 选牌界面还开着时同样由 ShowPersistentCore 处理（2026-11-29）。
+        if (IsBarAlive())
         {
             ShowPersistent();
         }
@@ -1595,11 +1597,8 @@ public static class BlockPreviewDisplay
             return;
         }
 
-        if (!IsPersistent())
-        {
-            return;
-        }
-
+        // 「常驻显示」关闭时也要刷新：面板退化为「只显示当前格挡」的紧凑形态，
+        // 不再直接 return 让面板保持隐藏（2026-11-29）。
         RefreshPersistentDue();
     }
 
@@ -1727,10 +1726,8 @@ public static class BlockPreviewDisplay
             GD.Print($"[{MainFile.ModId}] 保存配置失败: {e.Message}");
         }
 
-        if (!IsPersistent() && _panel != null && GodotObject.IsInstanceValid(_panel))
-        {
-            _panel.Visible = false;
-        }
+        // 锁定位置后不再强制隐藏：常驻关时面板要保持「只显示当前格挡」的紧凑形态，
+        // 由下一帧常驻刷新接管（2026-11-29）。
     }
 
     private static bool IsPersistent()
@@ -1793,11 +1790,9 @@ public static class BlockPreviewDisplay
 
         if (!cardContributes)
         {
-            if (IsPersistent())
-            {
-                ShowPersistent(card);
-            }
-            else if (_panel.Visible)
+            // 这张牌不带来任何格挡：整个面板不显示，也不回落常驻。
+            // 模组只显示游戏没有的东西 —— 玩家现成格挡由血条负责（2026-11-29）。
+            if (_panel != null && GodotObject.IsInstanceValid(_panel) && _panel.Visible)
             {
                 _panel.Visible = false;
             }
@@ -2175,12 +2170,15 @@ public static class BlockPreviewDisplay
             RippleBasinBlock = rippleBasinBlock,
             RippleBasinIcon = rippleBasinBlock > 0 ? rippleBasinIcon : null,
             Potions = persistentPotions,
-            // 第一行只放**确定**格挡；所向无敌的概率收益不进这里
+            // 总格挡**永远是完整总额**（玩家当前格挡 + 所有额外来源），两种开关都不做减法。
+            // 玩家要看的是「打完这张牌后总格挡会是多少」，所以不减血条已显示的那份（2026-11-30 三次修正）。
             TotalBlock = persistentCertain,
             // 第二行（估算行）收容所向无敌的概率收益
             EstimatedTotalBlock = persistentTotal,
             // 常驻时只有奥斯提生命这一项是非格挡（召唤/回复不拖牌就不会有）
             RealBlock = Math.Max(0, persistentCertain - ostyHpBlock),
+            // 常驻开：即使当前格挡为 0 也要画「=0 [盾]」，面板才不是空板（2026-11-30）。
+            AlwaysShowTotal = IsPersistent(),
             OstyHpBlock = ostyHpBlock,
             OstyHpIcon = ostyHpBlock > 0 ? ostyHpIcon : null,
             PlatingIcon = platingIcon,
@@ -2188,13 +2186,31 @@ public static class BlockPreviewDisplay
             FeelNoPainIcon = feelNoPainIcon,
         };
 
+        // 选牌界面（净化刚打出）保持预览；拖牌走 RefreshDragPreviewCore 自己的路径。
+        // 注意：这里**不**把「正在拖的牌」算进 previewing —— 拖攻击牌由
+        // RefreshDragPreviewCore 直接隐藏面板处理（2026-11-29）。
+        bool previewing = _pendingSelectCard != null || IsSelectionActive();
+
         _panel.SetValues(values);
 
         ApplyLayout();
 
-        if (!_panel.Visible)
+        // 常驻显示关：只有「额外格挡」（除当前格挡之外的任何来源）或受伤预览才露面板；
+        // 只有玩家自身那点格挡时不显示（血条已经有了）。
+        // 注意 hasAnything 用的是 extraBlock（判断「有没有额外来源」），
+        // 而 values.TotalBlock 仍是完整总额（含当前格挡）—— 两者用途不同，刻意分开（2026-11-30）。
+        int extraBlock = Math.Max(0, persistentCertain - currentBlock);
+
+        bool hasAnything = extraBlock > 0
+                           || values.IncomingDamage > 0
+                           || values.IncomingUnblockable > 0
+                           || values.IncomingFatal;
+
+        bool shouldShow = IsPersistent() || previewing || hasAnything;
+
+        if (_panel.Visible != shouldShow)
         {
-            _panel.Visible = true;
+            _panel.Visible = shouldShow;
         }
     }
 
@@ -2316,6 +2332,9 @@ public static class BlockPreviewDisplay
 
         handBlockSingle += GetDiscardSlyBlock(card);
         int mirageBlockSingle = GetMirageBlock(card, out var mirageIcon);
+
+        // 巩固（Entrench）：把当前格挡再加一遍 → 新增 = 当前格挡（含环境倍率）。
+        int entrenchBlockSingle = GetEntrenchBlock(card, creature, out _);
         int escapePlanBlockSingle = GetEscapePlanBlock(card, out int escapePlanPercent);
         int danseBlockSingle = GetDanseMacabreBlock(card, creature, out var danseIcon);
         int rageBlockSingle = GetRageBlock(card, creature, out var rageIcon);
@@ -2717,7 +2736,8 @@ public static class BlockPreviewDisplay
                            + permafrostBlock + regaliteBlock + goldCablesBlock + abacusBlock
                            + twineBlock + songPathBlock + lullabyBlock + allIsWellBlock
                            + orichalcumBlock + fakeOrichalcumBlock
-                           + rippleBasinBlock + toughBandagesBlock;
+                           + rippleBasinBlock + toughBandagesBlock
+                           + entrenchBlockSingle;
 
         int uncertainTotal = (escapePlanCertain ? 0 : escapePlanBlock)
                              + extraPlayBlock + (invincibleCertain ? 0 : invincibleBlock)
@@ -2778,6 +2798,7 @@ public static class BlockPreviewDisplay
             OverflowBlock = overflowBlock,
             OverflowIcon = overflowBlock > 0 ? overflowIcon : null,
             DanseBlock = danseBlock,
+            EntrenchBlock = entrenchBlockSingle,
             RageBlock = rageBlock,
             AfterimageBlock = afterimageBlock,
             FeelNoPainBlock = feelNoPainBlock,
@@ -2827,6 +2848,9 @@ public static class BlockPreviewDisplay
             LullabyIcon = lullabyBlock > 0 ? lullabyIcon : null,
             AllIsWellBlock = allIsWellBlock,
             AllIsWellIcon = allIsWellBlock > 0 ? allIsWellIcon : null,
+            // 拖牌按**完整口径**给（含玩家当前格挡），与血条一致；
+            // 常驻关的紧凑态由 ShowPersistentCore 自己减（2026-11-30）。
+            // ⚠️ 不能改上面的 realBlock 变量本身 —— 它还要喂给 GetIncomingDamage 做受伤计算。
             TotalBlock = certainTotal,
             EstimatedTotalBlock = estimatedTotal,
             RealBlock = realBlock,
@@ -2861,6 +2885,19 @@ public static class BlockPreviewDisplay
         foreach (var prop in typeof(BlockPreviewValues).GetProperties())
         {
             if (prop.PropertyType != typeof(int))
+            {
+                continue;
+            }
+
+            // 受伤预览不是「这张牌带来的格挡」：拖攻击牌时它通常 > 0，
+            // 算进来会把「不产格挡的牌」误判成有贡献（2026-11-29）。
+            // 三个汇总量同理：2026-11-30 起它们含玩家当前格挡，拖任何牌都 > 0，
+            // 再算进来「拖攻击牌 → 面板隐藏」就彻底失效（2026-11-30）。
+            if (prop.Name is nameof(BlockPreviewValues.IncomingDamage)
+                or nameof(BlockPreviewValues.IncomingUnblockable)
+                or nameof(BlockPreviewValues.TotalBlock)
+                or nameof(BlockPreviewValues.EstimatedTotalBlock)
+                or nameof(BlockPreviewValues.RealBlock))
             {
                 continue;
             }
@@ -2979,9 +3016,35 @@ public static class BlockPreviewDisplay
             return 0;
         }
 
-        // ⚠️ 奥斯提（`DieForYouPower`）只能替玩家挡**怪物攻击**，
-        // 手牌 / 状态伤害只能由玩家自己的格挡吸收（2026-11-25 修正）。
-        int ostyBlock = GetOstyHpBlock(creature, out _);
+        // ── 奥斯提承伤（`ostyForAttack`）：**只抵敌人的攻击意图** ─────────────
+        //
+        // 游戏侧的门禁在 `DieForYouPower.ModifyUnblockedDamageTarget`
+        // （`Powers/DieForYouPower.cs:20-23`）：
+        //     if (!props.IsPoweredAttack()) return target;
+        // 而 `IsPoweredAttack` = 带 `ValueProp.Move` 且不带 `Unpowered`
+        // （`ValueProps/ValuePropExtensions.cs:4-11`）。所以：
+        //   - 敌人攻击意图 → 引擎固定用 `ValueProp.Move`（`AttackIntent.cs:75`）→ 奥斯提吃；
+        //   - 缠绕 / 瓦解 → `ValueProp.Unpowered`（`ConstrictPower.cs:12`、
+        //     `DisintegrationPower.cs:12`）→ 奥斯提**不吃**，只能由玩家格挡吸收；
+        //   - 毒 / 手牌诅咒 / 各类「失去生命」→ 不可格挡或直接扣血 → 奥斯提同样不吃。
+        //
+        // ⚠️ 因此这个值**只能**参与下面的攻击抵扣。谁要是把它并进
+        //    `otherBlockable` / `totalUnblockable`，数值立刻就是错的。
+        int ostyForAttack = GetOstyHpBlock(creature, out _);
+
+        // 拖起的牌如果会召唤，召唤会**同步提升奥斯提的生命上限与当前生命**
+        // （`OstyCmd.Summon` → `GainMaxHp` 内部连带 `Heal`，见 4.8③），
+        // 因此这些新生命在敌人攻击之前就能替玩家承伤 —— 口径要与「召唤」段一致，
+        // 否则面板显示 `+9 [召唤]`、总格挡变大了，`-X` 却一点没减（2026-11-26）。
+        // 同样只进攻击抵扣，不碰状态 / 诅咒段。
+        //
+        // 播放次数传 1：X 费牌（挽歌 `Dirge`）第二次播放时能量已耗尽、X=0，
+        // 而 `GetOstySummonBlock` 内部对 X 费本来就是 `plays = 1`。
+        if (card != null)
+        {
+            int summonGain = GetOstySummonBlock(card, creature, 1, out _);
+            ostyForAttack += Math.Max(0, summonGain);
+        }
 
         // 玩家格挡**只有一份**：先抵「手牌/状态」伤害，剩余的再抵攻击。
         // （状态在回合结束时结算，早于敌人回合的攻击；否则同一份格挡会被扣两次）
@@ -2990,7 +3053,8 @@ public static class BlockPreviewDisplay
         int blockLeftForAttack = Math.Max(0, block - otherBlockable);
 
         // 攻击：剩余玩家格挡 + 奥斯提承伤都能挡
-        int attackUnblocked = Math.Max(0, attack - blockLeftForAttack - ostyBlock);
+        // （奥斯提这部分仅限攻击意图，见上面的适用范围说明）
+        int attackUnblocked = Math.Max(0, attack - blockLeftForAttack - ostyForAttack);
 
         int blockableUnblocked = attackUnblocked + otherUnblocked;
 
@@ -3474,7 +3538,24 @@ public static class BlockPreviewDisplay
             return handAfterPlay * totalPlays;
         }
 
-        // 3) 其余牌按「每次播放生成几张」计算
+        // 3) 从抽牌堆「选牌转换」：降灵（Seance）/ 冲锋（Charge）
+        //
+        //    「转换 = 生成」，会触发创世之柱与君王矿石；但张数受**抽牌堆剩余张数**限制：
+        //      - 游戏侧 `CardSelectCmd.FromCombatPile` 只会从抽牌堆里给牌，堆空直接返回空，
+        //        `num <= MinSelect` 时更是直接全选（`CardSelectCmd.cs:278-285`）；
+        //      - 转换会把牌从抽牌堆拿走，所以重放（爆发 / 回声形态 / 复制药水）的
+        //        第二次只能在**剩下**的牌里选。
+        //    → 总量 = min(每次张数 × 播放次数, 抽牌堆张数)
+        //
+        //    ⚠️ 不要改成 `_generatedByCardsVar` 那一行：那张表不看抽牌堆，会虚报。
+        if (card is Seance || card is Charge)
+        {
+            int drawCount = PileType.Draw.GetPile(owner).Cards.Count;
+
+            return Math.Min(ReadCardsVar(card) * Math.Max(1, totalPlays), drawCount);
+        }
+
+        // 4) 其余牌按「每次播放生成几张」计算
         var spec = GetGeneratedCardsPerPlay(card);
 
         if (spec.Count <= 0)
@@ -3502,6 +3583,11 @@ public static class BlockPreviewDisplay
     /// 数据来自逐牌核对游戏反编译实现，一共覆盖 48 张会生成卡牌的牌。
     /// 张数只依赖卡面变量的牌查表；依赖局面（X 费、补满手牌、烧光手牌）的
     /// 在 EstimateGeneratedCardsTotal 或下面的分支里单独处理。
+    ///
+    /// ⚠️ 降灵（Seance）/ 冲锋（Charge）**不在**这张表里：它们从抽牌堆选牌转换，
+    ///    张数既要受抽牌堆剩余量限制，又要和播放次数一起封顶 —— 见
+    ///    <see cref="EstimateGeneratedCardsTotal"/> 的「从抽牌堆选牌转换」分支。
+    ///
     /// 没收录的牌一律返回 0 —— 宁可不显示，也不要多算而误导玩家。
     /// </summary>
     private static GeneratedCardsSpec GetGeneratedCardsPerPlay(CardModel card)
@@ -6128,6 +6214,45 @@ public static class BlockPreviewDisplay
 
         icon = GetPoisonIcon();
         return value;
+    }
+
+    /// <summary>
+    /// 巩固（Entrench）：`OnPlay` 是 `GainBlock(Owner.Creature.Block, Unpowered | Move)`，
+    /// 也就是**把当前格挡再加一遍** → 新增 = 当前格挡，总格挡变成 2 倍。
+    ///
+    /// 它 `GainsBlock = true` 却没有 `BlockVar` / `CalculatedBlockVar` / `DamageVar`，
+    /// 所以 `ComputeHandBlock` 和通用的 PreviewValue 分支都抓不到，必须单独成段。
+    ///
+    /// 乘数按各 power / 遗物**实际的 props 判据**逐条核对（2026-11-30）：
+    ///   - 融入暗影 `ShadowmeldPower`：**完全不检查 props** → × 2^层数，这里要乘；
+    ///   - 不动 `UnmovablePower`：判据是 `props.IsCardOrMonsterMove()`（只看 `Move`）
+    ///     → 巩固带 `Move`，实机会翻倍，这里也要乘；
+    ///   - 佩尔军团 `PaelsLegion`（遗物）：同样只看 `Move` → 要乘；
+    ///   - 不可格挡 `NoBlockPower`：命中 `Unpowered` 直接 return 1（**不归零**）→ 本段不进归零名单；
+    ///   - 敏捷 `DexterityPower` / 虚弱 `FrailPower`：走 `IsPoweredCardOrMonsterMoveBlock()`
+    ///     （`Move` 且**非** `Unpowered`）→ 巩固带 `Unpowered`，两者都不吃，所以既不乘也不归零。
+    /// </summary>
+    private static int GetEntrenchBlock(CardModel card, Creature? creature, out Texture2D? icon)
+    {
+        // 面板统一用盾图标（`IconTexture`），这里不单独返回图标。
+        icon = null;
+
+        if (card is not Entrench || creature == null)
+        {
+            return 0;
+        }
+
+        int value = Math.Max(0, creature.Block);
+
+        if (value <= 0)
+        {
+            return 0;
+        }
+
+        return value
+               * GetBlockGainMultiplier(creature)
+               * GetUnmovableMultiplier(creature)
+               * GetPaelsLegionMultiplier(card.Owner);
     }
 
     /// <summary>

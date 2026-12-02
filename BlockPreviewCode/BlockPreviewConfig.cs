@@ -102,6 +102,14 @@ public class BlockPreviewConfig : SimpleModConfig
     public static bool ShowPotion { get; set; } = true;
 
     /// <summary>
+    /// 只显示总格挡：**隐藏所有分段**（手牌 / 覆甲 / 冰球 / 遗物 / 奥斯提 / 估算行 / 药水行…），
+    /// 第一行只留纯数字总格挡（**不带 `=`**），红色 `-X` 受伤预览照常显示。
+    ///
+    /// 适合只想看「最终能挡多少」的人；关掉后恢复完整分段。
+    /// </summary>
+    public static bool ShowCompact { get; set; } = false;
+
+    /// <summary>
     /// Mod 自己的日志总闸（默认开）。三类日志写在
     /// <c>%APPDATA%\SlayTheSpire2\BlockPreviewLogs\</c>，**与游戏日志 godot.log 分开**：
     /// 「格挡追踪」（预览值 vs 实际获得）、「性能」、「球推演」，每类只保留最近 3 场战斗。

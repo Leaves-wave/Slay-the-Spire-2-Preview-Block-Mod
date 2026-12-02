@@ -83,6 +83,12 @@ public readonly record struct BlockPreviewValues
     public int RealBlock { get; init; }
 
     /// <summary>
+    /// 「常驻显示」开着的完整面板：即使总格挡为 0 也画出来（`=0 [盾]`），
+    /// 否则面板会退化成一个空板（2026-11-30）。
+    /// </summary>
+    public bool AlwaysShowTotal { get; init; }
+
+    /// <summary>
     /// 灰烬之灵（SpiritOfAshPower）：每打出一张**虚无（Ethereal）**牌获得「层数」点格挡。
     /// 只在拖的牌本身带 `CardKeyword.Ethereal` 时才有值。
     /// </summary>
@@ -137,6 +143,9 @@ public readonly record struct BlockPreviewValues
     public IReadOnlyList<PotionPreview>? Potions { get; init; }
 
     public int DanseBlock { get; init; }
+
+    /// <summary>巩固（Entrench）：把当前格挡再加一遍，新增 = 当前格挡（已含环境倍率）。</summary>
+    public int EntrenchBlock { get; init; }
 
     public int RageBlock { get; init; }
 
@@ -322,6 +331,9 @@ public partial class BlockPreviewPanel : Control
     private VBoxContainer? _root;
     private HBoxContainer? _content;
     private Label? _totalLabel;
+
+    /// <summary>总格挡后面那个盾图标：它是 _content 的独立子节点，显隐必须与 _totalLabel 成对。</summary>
+    private TextureRect? _totalIcon;
     private Label? _incomingLabel;
     private TextureRect? _incomingIcon;
     private Label? _unblockableLabel;
@@ -358,6 +370,7 @@ public partial class BlockPreviewPanel : Control
     private BonusRow? _evokeRow;
     private BonusRow? _overflowRow;
     private BonusRow? _danseRow;
+    private BonusRow? _entrenchRow;
     private BonusRow? _rageRow;
     private BonusRow? _afterimageRow;
     private BonusRow? _feelNoPainRow;
@@ -440,6 +453,9 @@ public partial class BlockPreviewPanel : Control
     private Tween? _hintTween;
 
     private string _lastTotal = "";
+
+    /// <summary>上一帧的紧凑模式状态，用于开关切换时强制重排一次。</summary>
+    private bool _lastCompact = false;
     private string _lastEstimateBase = "";
     private string _lastEstimatedTotal = "";
     private string _lastPotionBase = "";
@@ -459,6 +475,7 @@ public partial class BlockPreviewPanel : Control
     private int _lastEvoke = -1;
     private int _lastOverflow = -1;
     private int _lastDanse = -1;
+    private int _lastEntrench = -1;
     private int _lastRage = -1;
     private int _lastAfterimage = -1;
     private int _lastFeelNoPain = -1;
@@ -547,6 +564,10 @@ public partial class BlockPreviewPanel : Control
         // +蜃景按毒层获得的格挡 [中毒图标]
         _poisonRow = CreateBonusRow("PoisonBonus", null, " +");
         _content.AddChild(_poisonRow.Box);
+
+        // +巩固（Entrench）：把当前格挡再加一遍 → 总格挡翻倍 [盾]
+        _entrenchRow = CreateBonusRow("EntrenchBonus", IconTexture, " +");
+        _content.AddChild(_entrenchRow.Box);
 
         // +逃脱计划：命中率 100% 时是确定收益（不带 %），只在这时才出现在第一行
         _escapePlanRow = CreateBonusRow("EscapePlanBonus", IconTexture, " +");
@@ -711,7 +732,11 @@ public partial class BlockPreviewPanel : Control
         // 第一行末尾：=确定总护盾 [盾]
         _totalLabel = MakeLabel("TotalBlock");
         _content.AddChild(_totalLabel);
-        _content.AddChild(MakeIcon(IconTexture));
+
+        // 盾图标必须存字段：它和 _totalLabel 是两个独立子节点，
+        // 只隐藏文字的话会剩下一个孤零零的盾（2026-11-29 实测）。
+        _totalIcon = MakeIcon(IconTexture);
+        _content.AddChild(_totalIcon);
 
         // 第一行末尾：本回合**即将受到**的伤害（红色，所有来源合并成一个数；不带图标）
         _incomingLabel = MakeLabel("IncomingDamage");
@@ -843,13 +868,25 @@ public partial class BlockPreviewPanel : Control
 
         // 这一手有没有"不确定项"（估算 ? / 概率 %）。
         // 没有就整条第二行隐藏，面板退回单行高度。
+        // 紧凑模式（设置里的「只显示总格挡」）：所有分段一律不画，只留总格挡与红色 -X。
+        bool compact = BlockPreviewConfig.ShowCompact;
+
+        // 开关切换的那一帧必须强制重排一次：各段数值往往没变，
+        // ApplyBonusRow 全返回 false 的话 ResizeToContent 不会被触发，面板会卡在旧尺寸。
+        if (compact != _lastCompact)
+        {
+            _lastCompact = compact;
+            changed = true;
+        }
+
         int uncertainTotal = Math.Max(0, values.EstimatedTotalBlock - values.TotalBlock);
-        bool showEstimateLine = uncertainTotal > 0;
+        bool showEstimateLine = !compact && uncertainTotal > 0;
 
         // ---- 第一行：只放确定的段 ----
         changed |= ApplyBonusRow(_handRow, values.HandBlock, null, ref _lastHand);
         changed |= ApplyBonusRow(_damageRow, values.DamageBlock, values.DamageIcon, ref _lastDamage);
         changed |= ApplyBonusRow(_poisonRow, values.PoisonBlock, values.PoisonIcon, ref _lastPoison);
+        changed |= ApplyBonusRow(_entrenchRow, values.EntrenchBlock, null, ref _lastEntrench);
 
         // 逃脱计划：命中率 100% 时这一抽必定是技能牌，属于确定收益，
         // 显示成普通加项（不带 %），也计入第一行的 =X。
@@ -901,8 +938,11 @@ public partial class BlockPreviewPanel : Control
         changed |= ApplyBonusRow(_lullabyRow, values.LullabyBlock, values.LullabyIcon, ref _lastLullaby);
         changed |= ApplyBonusRow(_allIsWellRow, values.AllIsWellBlock, values.AllIsWellIcon, ref _lastAllIsWell);
 
-        // 第一行末尾的确定总额
-        string totalText = $"={values.TotalBlock}";
+        // 第一行末尾的确定总额。只有全局「只显示总格挡」（ShowCompact）才去掉等号；
+        // 「常驻显示」关掉也保留等号 —— 总格挡是完整总额，不是「额外量」（2026-11-30）。
+        string totalText = BlockPreviewConfig.ShowCompact
+            ? $"{values.TotalBlock}"
+            : $"={values.TotalBlock}";
 
         if (totalText != _lastTotal)
         {
@@ -912,6 +952,23 @@ public partial class BlockPreviewPanel : Control
                 _totalLabel.Text = totalText;
             }
 
+            changed = true;
+        }
+
+        // 总格挡为 0 时不画（避免「=0 [盾]」）——除非这是「常驻显示」开着的完整面板：
+        // 那时 0 也是有效信息，面板不能空着（2026-11-30）。
+        bool showTotal = values.AlwaysShowTotal || values.TotalBlock > 0;
+
+        if (_totalLabel != null && _totalLabel.Visible != showTotal)
+        {
+            _totalLabel.Visible = showTotal;
+            changed = true;
+        }
+
+        // 图标与文字成对隐藏：只藏文字会剩下一个孤零零的盾（2026-11-29 修复）。
+        if (_totalIcon != null && _totalIcon.Visible != showTotal)
+        {
+            _totalIcon.Visible = showTotal;
             changed = true;
         }
 
@@ -965,7 +1022,10 @@ public partial class BlockPreviewPanel : Control
         //   - 基数是**真实格挡**，排除奥斯提生命（生命不参与药水效果）
         //   - 结尾总值 = 真实格挡 + 各瓶药水
         var potions = values.Potions;
-        int potionCount = potions?.Count ?? 0;
+
+        // 紧凑模式：第三行整条不出现。数量归零后，基数 / 各瓶 / 结尾总值 /
+        // 奥斯提三项文本会一并变空，_potionLine 也会自动隐藏。
+        int potionCount = compact ? 0 : (potions?.Count ?? 0);
 
         // 按需补足 row（药水槽数量由遗物决定，可能超过 3）
         while (_potionBonusRows.Count < potionCount)
@@ -1121,12 +1181,34 @@ public partial class BlockPreviewPanel : Control
 
         bool visible = amount > 0;
 
+        // 紧凑模式：所有分段一律隐藏。这里**不更新 last**，
+        // 这样切回完整模式时第一次调用会走下面的正常分支重新渲染，不会残留隐藏。
+        if (BlockPreviewConfig.ShowCompact)
+        {
+            if (row.Box.Visible)
+            {
+                row.Box.Visible = false;
+            }
+
+            return false;
+        }
+
         if (amount == last)
         {
             // 数值没变时，图标若换了也要跟着换（换球/换 buff 的情况）
             if (icon != null && row.Icon.Texture != icon)
             {
                 row.Icon.Texture = icon;
+            }
+
+            // 从紧凑模式切回来时数值往往没变，但盒子还是隐藏的 —— 补一次显隐同步，
+            // 否则这一行会「消失不回」（2026-11-29 修复）。
+            if (row.Box.Visible != visible)
+            {
+                row.Box.Visible = visible;
+                row.Label.Text = visible ? row.Prefix + amount + suffix : "";
+
+                return true;
             }
 
             return false;
@@ -1159,11 +1241,49 @@ public partial class BlockPreviewPanel : Control
 
         bool visible = amount > 0;
 
+        // 紧凑模式：估算行整体不出现（同样不更新缓存，理由见 ApplyBonusRow）。
+        if (BlockPreviewConfig.ShowCompact)
+        {
+            if (row.Box.Visible)
+            {
+                row.Box.Visible = false;
+            }
+
+            return false;
+        }
+
         if (amount == lastAmount && percent == lastPercent)
         {
             if (icon != null && row.Icon.Texture != icon)
             {
                 row.Icon.Texture = icon;
+            }
+
+            // 从紧凑模式切回来、数值又恰好没变时，把显隐与文本补回来。
+            if (row.Box.Visible != visible)
+            {
+                row.Box.Visible = visible;
+
+                if (!visible)
+                {
+                    row.Label.Text = "";
+
+                    if (row.PercentLabel != null)
+                    {
+                        row.PercentLabel.Text = "";
+                    }
+                }
+                else
+                {
+                    row.Label.Text = $"{row.Prefix}{amount}";
+
+                    if (row.PercentLabel != null)
+                    {
+                        row.PercentLabel.Text = percent >= 0 ? $"{percent}%" : "";
+                    }
+                }
+
+                return true;
             }
 
             return false;
@@ -1310,6 +1430,7 @@ public partial class BlockPreviewPanel : Control
         ApplyFontTo(_handRow?.Label, template);
         ApplyFontTo(_damageRow?.Label, template);
         ApplyFontTo(_poisonRow?.Label, template);
+        ApplyFontTo(_entrenchRow?.Label, template);
         ApplyFontTo(_escapePlanRow?.Label, template);
         ApplyFontTo(_invincibleRow?.Label, template);
         ApplyFontTo(_platingRow?.Label, template);
