@@ -2186,6 +2186,9 @@ public static class BlockPreviewDisplay
             FeelNoPainIcon = feelNoPainIcon,
         };
 
+        // 统一丢弃已释放的图标纹理（2026-12-04：悬空纹理会让面板整块冻结）
+        values = SanitizeIcons(values);
+
         // 选牌界面（净化刚打出）保持预览；拖牌走 RefreshDragPreviewCore 自己的路径。
         // 注意：这里**不**把「正在拖的牌」算进 previewing —— 拖攻击牌由
         // RefreshDragPreviewCore 直接隐藏面板处理（2026-11-29）。
@@ -2312,6 +2315,90 @@ public static class BlockPreviewDisplay
 
         icon = TryGetPowerIcon<SpiritOfAshPower>();
         return power.Amount * totalPlays;
+    }
+
+    /// <summary>
+    /// 纹理是否还有效（Godot 资源释放后必须丢弃）。
+    ///
+    /// Godot 在战斗结束 / 球被移除 / 场景卸载时会释放 `CompressedTexture2D`，
+    /// 而 C# 侧的托管引用**不会**阻止释放，于是变成「悬空纹理」：
+    /// `TextureRect.SetTexture` 访问它的 native 指针会抛 `ObjectDisposedException`。
+    /// 2026-12-04 冰球段不显示就是从这里开始的（异常把整次 `SetValues` 打断）。
+    ///
+    /// 检查用 `GodotObject.IsInstanceValid`：只读 native 指针，不调用对象自身的方法
+    /// （`GetWidth()` 之类在释放后同样会抛）。
+    /// </summary>
+    private static Texture2D? SafeIcon(Texture2D? icon)
+    {
+        if (icon == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return GodotObject.IsInstanceValid(icon) ? icon : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 把 values 里所有图标字段过一遍 <see cref="SafeIcon"/>，一次性丢弃悬空纹理。
+    ///
+    /// ⚠️ `BlockPreviewValues` 将来新增 `*Icon` 字段时**必须同步加进这里**，
+    /// 否则新段还会踩同一个「已释放纹理」的坑（2026-12-04）。
+    /// </summary>
+    private static BlockPreviewValues SanitizeIcons(BlockPreviewValues values)
+    {
+        return values with
+        {
+            AbacusIcon = SafeIcon(values.AbacusIcon),
+            AfterimageIcon = SafeIcon(values.AfterimageIcon),
+            AllIsWellIcon = SafeIcon(values.AllIsWellIcon),
+            BoneFluteIcon = SafeIcon(values.BoneFluteIcon),
+            CloakClaspIcon = SafeIcon(values.CloakClaspIcon),
+            DamageIcon = SafeIcon(values.DamageIcon),
+            DanseIcon = SafeIcon(values.DanseIcon),
+            DeathDoorIcon = SafeIcon(values.DeathDoorIcon),
+            DoomCloakIcon = SafeIcon(values.DoomCloakIcon),
+            EvokeIcon = SafeIcon(values.EvokeIcon),
+            ExtraPlayIcon = SafeIcon(values.ExtraPlayIcon),
+            FakeOrichalcumIcon = SafeIcon(values.FakeOrichalcumIcon),
+            FastenIcon = SafeIcon(values.FastenIcon),
+            FeelNoPainIcon = SafeIcon(values.FeelNoPainIcon),
+            FiendFireIcon = SafeIcon(values.FiendFireIcon),
+            FiendFireReplayIcon = SafeIcon(values.FiendFireReplayIcon),
+            FrostIcon = SafeIcon(values.FrostIcon),
+            GalacticDustIcon = SafeIcon(values.GalacticDustIcon),
+            GoldCablesIcon = SafeIcon(values.GoldCablesIcon),
+            IntimidatingHelmetIcon = SafeIcon(values.IntimidatingHelmetIcon),
+            InvincibleIcon = SafeIcon(values.InvincibleIcon),
+            LullabyIcon = SafeIcon(values.LullabyIcon),
+            OrichalcumIcon = SafeIcon(values.OrichalcumIcon),
+            OrnamentalFanIcon = SafeIcon(values.OrnamentalFanIcon),
+            OstyHealIcon = SafeIcon(values.OstyHealIcon),
+            OstyHpIcon = SafeIcon(values.OstyHpIcon),
+            OstySummonIcon = SafeIcon(values.OstySummonIcon),
+            OverflowIcon = SafeIcon(values.OverflowIcon),
+            PermafrostIcon = SafeIcon(values.PermafrostIcon),
+            PlatingIcon = SafeIcon(values.PlatingIcon),
+            PoisonIcon = SafeIcon(values.PoisonIcon),
+            RageIcon = SafeIcon(values.RageIcon),
+            RegaliteIcon = SafeIcon(values.RegaliteIcon),
+            RippleBasinIcon = SafeIcon(values.RippleBasinIcon),
+            SecondWindReplayIcon = SafeIcon(values.SecondWindReplayIcon),
+            SongPathIcon = SafeIcon(values.SongPathIcon),
+            SpiritOfAshIcon = SafeIcon(values.SpiritOfAshIcon),
+            StarChildIcon = SafeIcon(values.StarChildIcon),
+            StarPillarIcon = SafeIcon(values.StarPillarIcon),
+            ToughBandagesIcon = SafeIcon(values.ToughBandagesIcon),
+            TuningForkIcon = SafeIcon(values.TuningForkIcon),
+            TwineIcon = SafeIcon(values.TwineIcon),
+            WindDaughterIcon = SafeIcon(values.WindDaughterIcon),
+        };
     }
 
     /// <summary>
@@ -2868,6 +2955,9 @@ public static class BlockPreviewDisplay
             PoisonIcon = mirageBlock > 0 ? mirageIcon : null,
         };
 
+        // 统一丢弃已释放的图标纹理（2026-12-04）
+        values = SanitizeIcons(values);
+
         // 自动判定「这张牌是否有任何收益」：任何一个 int 段非 0 就显示面板。
         // 用反射遍历所有字段，以后新增段会自动包含（2026-11-24）。
         cardContributes = HasAnyValue(values);
@@ -3246,7 +3336,8 @@ public static class BlockPreviewDisplay
     /// <summary>攻击意图的剑图标（第一行末尾的「即将受到伤害」用）。</summary>
     public static Texture2D? GetIntentAttackIcon()
     {
-        if (_intentAttackIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_intentAttackIconResolved && SafeIcon(_intentAttackIcon) != null)
         {
             return _intentAttackIcon;
         }
@@ -5306,7 +5397,8 @@ public static class BlockPreviewDisplay
     private static Texture2D? GetAllIsWellIcon()
     {
 #if STS2_FOOL
-        if (_allIsWellIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_allIsWellIconResolved && SafeIcon(_allIsWellIcon) != null)
         {
             return _allIsWellIcon;
         }
@@ -5488,7 +5580,8 @@ public static class BlockPreviewDisplay
     private static Texture2D? GetSongPathIcon()
     {
 #if STS2_FOOL
-        if (_songPathIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_songPathIconResolved && SafeIcon(_songPathIcon) != null)
         {
             return _songPathIcon;
         }
@@ -5514,7 +5607,8 @@ public static class BlockPreviewDisplay
     private static Texture2D? GetLullabyIcon()
     {
 #if STS2_FOOL
-        if (_lullabyIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_lullabyIconResolved && SafeIcon(_lullabyIcon) != null)
         {
             return _lullabyIcon;
         }
@@ -7295,7 +7389,8 @@ public static class BlockPreviewDisplay
     /// <summary>重放段图标：迅速（Swift）附魔的图标。</summary>
     private static Texture2D? GetSwiftIcon()
     {
-        if (_swiftIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_swiftIconResolved && SafeIcon(_swiftIcon) != null)
         {
             return _swiftIcon;
         }
@@ -7321,7 +7416,8 @@ public static class BlockPreviewDisplay
     /// <summary>恶魔之焰那一段的图标：恶魔形态（Demon Form）的状态图标。</summary>
     private static Texture2D? GetDemonFormIcon()
     {
-        if (_demonFormIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_demonFormIconResolved && SafeIcon(_demonFormIcon) != null)
         {
             return _demonFormIcon;
         }
@@ -7790,7 +7886,7 @@ public static class BlockPreviewDisplay
                 SimOrbKind.Frost,
                 Math.Max(0, (int)Math.Floor(frost.EvokeVal)),
                 Math.Max(0, (int)Math.Floor(frost.PassiveVal)),
-                frost.Icon ?? TryLoadFrostOrbIconDirect() ?? FindBlockIcon());
+                SafeIcon(frost.Icon) ?? SafeIcon(TryLoadFrostOrbIconDirect()) ?? FindBlockIcon());
         }
 
         var kind = orb switch
@@ -7802,7 +7898,7 @@ public static class BlockPreviewDisplay
             _ => SimOrbKind.Other,
         };
 
-        return new SimOrb(kind, 0, 0, orb.Icon);
+        return new SimOrb(kind, 0, 0, SafeIcon(orb.Icon));
     }
 
     /// <summary>
@@ -7834,6 +7930,9 @@ public static class BlockPreviewDisplay
     private static Texture2D? _frostOrbIconCache;
     private static bool _frostOrbIconLoaded;
 
+    // 缓存失效后的重试节流（2026-12-04）：避免每帧遍历 AssetCache
+    private static long _frostOrbIconRetryAtMs;
+
     /// <summary>
     /// 兜底：按资源路径直接加载冰球图标（场上还没生成过冰球时用）。
     ///
@@ -7844,12 +7943,22 @@ public static class BlockPreviewDisplay
     /// </summary>
     private static Texture2D? TryLoadFrostOrbIconDirect()
     {
-        if (_frostOrbIconLoaded)
+        // 缓存还活着 → 直接用（2026-12-04：静态缓存里可能躺着已被 Godot 释放的悬空纹理）
+        if (SafeIcon(_frostOrbIconCache) is { } alive)
         {
-            return _frostOrbIconCache;
+            return alive;
+        }
+
+        // 加载过、但缓存已失效：节流重试，而不是「解析过就永久返回坏值」
+        long nowMs = (long)Time.GetTicksMsec();
+
+        if (_frostOrbIconLoaded && nowMs - _frostOrbIconRetryAtMs < 2000)
+        {
+            return null;
         }
 
         _frostOrbIconLoaded = true;
+        _frostOrbIconRetryAtMs = nowMs;
 
         // ① 先从**已注册的资源**里找（不依赖硬编码路径，最稳）：
         //    `AssetCache.GetCacheKeys()` 能列出游戏已加载的所有资源路径。
@@ -7864,11 +7973,11 @@ public static class BlockPreviewDisplay
                 {
                     var icon = PreloadManager.Cache.GetCompressedTexture2D(key);
 
-                    if (icon != null)
+                    if (SafeIcon(icon) is { } safeIcon)
                     {
-                        _frostOrbIconCache = icon;
+                        _frostOrbIconCache = safeIcon;
                         BlockPreviewLog.Perf($"[诊断] 冰球图标加载成功: {key}");
-                        return icon;
+                        return safeIcon;
                     }
                 }
             }
@@ -7896,12 +8005,11 @@ public static class BlockPreviewDisplay
                     continue;
                 }
 
-                _frostOrbIconCache = PreloadManager.Cache.GetCompressedTexture2D(path);
-
-                if (_frostOrbIconCache != null)
+                if (SafeIcon(PreloadManager.Cache.GetCompressedTexture2D(path)) is { } loaded)
                 {
+                    _frostOrbIconCache = loaded;
                     BlockPreviewLog.Perf($"[诊断] 冰球图标加载成功: {path}");
-                    return _frostOrbIconCache;
+                    return loaded;
                 }
             }
             catch
@@ -7911,7 +8019,10 @@ public static class BlockPreviewDisplay
         }
 
         BlockPreviewLog.Perf("[诊断] 冰球图标未找到，退回格挡图标");
-        return _frostOrbIconCache;
+
+        // 走到这里说明缓存已失效（开头已用 SafeIcon 判断过），必须返回 null，
+        // 由调用方的 FindBlockIcon() 兜底 —— 不能把悬空纹理再抛出去（2026-12-04）。
+        return null;
     }
 
     /// <summary>
@@ -7933,16 +8044,12 @@ public static class BlockPreviewDisplay
             {
                 foreach (var orb in orbs)
                 {
-                    if (orb is FrostOrb frost)
+                    // 只取**有效**的球图标：球被移除 / 战斗结束后 `Icon` 会被 Godot 释放，
+                    // 缓存悬空纹理是 2026-12-04 面板冻结的源头之一。
+                    if (orb is FrostOrb frost && SafeIcon(frost.Icon) is { } orbIcon)
                     {
-                        _frostOrbIconCache = frost.Icon;
-
-                        if (_frostOrbIconCache != null)
-                        {
-                            return _frostOrbIconCache;
-                        }
-
-                        break;
+                        _frostOrbIconCache = orbIcon;
+                        return orbIcon;
                     }
                 }
             }
@@ -7952,7 +8059,13 @@ public static class BlockPreviewDisplay
             BlockPreviewLog.Perf($"[诊断] 取冰球图标失败: {e.Message}");
         }
 
-        return TryLoadFrostOrbIconDirect() ?? _frostOrbIconCache ?? FindBlockIcon();
+        if (SafeIcon(TryLoadFrostOrbIconDirect()) is { } direct)
+        {
+            return direct;
+        }
+
+        // 血条上的盾图标是每次从节点实时取的，一定有效
+        return FindBlockIcon();
     }
 
     /// <summary>
@@ -8037,7 +8150,8 @@ public static class BlockPreviewDisplay
     /// </summary>
     private static Texture2D? GetStrengthIcon()
     {
-        if (_strengthIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_strengthIconResolved && SafeIcon(_strengthIcon) != null)
         {
             return _strengthIcon;
         }
@@ -8062,7 +8176,8 @@ public static class BlockPreviewDisplay
     /// </summary>
     public static Texture2D? GetPoisonIcon()
     {
-        if (_poisonIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_poisonIconResolved && SafeIcon(_poisonIcon) != null)
         {
             return _poisonIcon;
         }
@@ -8090,7 +8205,8 @@ public static class BlockPreviewDisplay
     /// </summary>
     private static Texture2D? GetBurstIcon()
     {
-        if (_burstIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_burstIconResolved && SafeIcon(_burstIcon) != null)
         {
             return _burstIcon;
         }
@@ -8115,7 +8231,8 @@ public static class BlockPreviewDisplay
     /// </summary>
     private static Texture2D? GetEvokeIcon()
     {
-        if (_evokeIconResolved)
+        // 缓存失效就允许重新解析（2026-12-04：Godot 释放纹理后旧对象是悬空引用）
+        if (_evokeIconResolved && SafeIcon(_evokeIcon) != null)
         {
             return _evokeIcon;
         }

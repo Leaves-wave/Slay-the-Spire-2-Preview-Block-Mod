@@ -864,6 +864,19 @@ public partial class BlockPreviewPanel : Control
     /// <summary>更新显示的整组数值（内部带缓存，值没变就不重排）。</summary>
     public void SetValues(BlockPreviewValues values)
     {
+        try
+        {
+            SetValuesCore(values);
+        }
+        catch (Exception e)
+        {
+            // 最后一道网（2026-12-04）：正常路径不应触发，触发说明还有漏网的图标或控件异常。
+            BlockPreviewLog.Perf($"[诊断] SetValues 失败: {e.Message}");
+        }
+    }
+
+    private void SetValuesCore(BlockPreviewValues values)
+    {
         bool changed = false;
 
         // 这一手有没有"不确定项"（估算 ? / 概率 %）。
@@ -1068,7 +1081,7 @@ public partial class BlockPreviewPanel : Control
 
             if (preview.Icon != null)
             {
-                row.Icon.Texture = preview.Icon;
+                TrySetIcon(row, preview.Icon);
             }
         }
 
@@ -1172,7 +1185,75 @@ public partial class BlockPreviewPanel : Control
         }
     }
 
+    /// <summary>
+    /// 纹理是否还能用。
+    ///
+    /// ⚠️ 2026-12-04 冰球段不显示的真凶：Godot 在战斗结束 / 球被移除 / 场景卸载时会释放
+    /// `CompressedTexture2D`，而 mod 大量静态缓存（`_frostOrbIconCache` / `_evokeIcon` …）
+    /// 和「真实模型实例的 Icon」仍持有托管引用。释放后 `TextureRect.SetTexture` 会抛
+    /// `ObjectDisposedException`，把整次 `SetValues` 打断 → 面板永久冻结。
+    ///
+    /// 注意必须用 `GodotObject.IsInstanceValid`（读 native 指针，不抛），
+    /// 不能调用纹理自身的任何方法（`GetWidth()` 之类也会抛）。
+    /// </summary>
+    private static Texture2D? SafeTexture(Texture2D? texture)
+    {
+        if (texture == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return GodotObject.IsInstanceValid(texture) ? texture : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>安全换图标：纹理无效 / 赋值失败一律静默跳过，并保证不向外抛。</summary>
+    private static bool TrySetIcon(BonusRow row, Texture2D? icon)
+    {
+        var safe = SafeTexture(icon);
+
+        if (safe == null)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (row.Icon.Texture != safe)
+            {
+                row.Icon.Texture = safe;
+            }
+
+            return true;
+        }
+        catch (Exception e)
+        {
+            BlockPreviewLog.Perf($"[诊断] 设置图标失败({row.Box.Name}): {e.Message}");
+            return false;
+        }
+    }
+
     private static bool ApplyBonusRow(BonusRow? row, int amount, Texture2D? icon, ref int last, string suffix = "")
+    {
+        try
+        {
+            return ApplyBonusRowCore(row, amount, icon, ref last, suffix);
+        }
+        catch (Exception e)
+        {
+            // 一行坏了不能拖垮整块面板（2026-12-04）
+            BlockPreviewLog.Perf($"[诊断] 段渲染失败({row?.Box.Name}): {e.Message}");
+            return false;
+        }
+    }
+
+    private static bool ApplyBonusRowCore(BonusRow? row, int amount, Texture2D? icon, ref int last, string suffix = "")
     {
         if (row == null)
         {
@@ -1198,7 +1279,7 @@ public partial class BlockPreviewPanel : Control
             // 数值没变时，图标若换了也要跟着换（换球/换 buff 的情况）
             if (icon != null && row.Icon.Texture != icon)
             {
-                row.Icon.Texture = icon;
+                TrySetIcon(row, icon);
             }
 
             // 从紧凑模式切回来时数值往往没变，但盒子还是隐藏的 —— 补一次显隐同步，
@@ -1221,7 +1302,7 @@ public partial class BlockPreviewPanel : Control
         // 传 null 表示"保持原图标"（手牌段固定用盾图标）
         if (icon != null)
         {
-            row.Icon.Texture = icon;
+            TrySetIcon(row, icon);
         }
 
         return true;
@@ -1233,6 +1314,20 @@ public partial class BlockPreviewPanel : Control
     /// 只看数值的话，"50% → 100%" 这种变化会被漏掉。
     /// </summary>
     private static bool ApplyChanceRow(BonusRow? row, int amount, int percent, Texture2D? icon, ref int lastAmount, ref int lastPercent)
+    {
+        try
+        {
+            return ApplyChanceRowCore(row, amount, percent, icon, ref lastAmount, ref lastPercent);
+        }
+        catch (Exception e)
+        {
+            // 一行坏了不能拖垮整块面板（2026-12-04）
+            BlockPreviewLog.Perf($"[诊断] 概率段渲染失败({row?.Box.Name}): {e.Message}");
+            return false;
+        }
+    }
+
+    private static bool ApplyChanceRowCore(BonusRow? row, int amount, int percent, Texture2D? icon, ref int lastAmount, ref int lastPercent)
     {
         if (row == null)
         {
@@ -1256,7 +1351,7 @@ public partial class BlockPreviewPanel : Control
         {
             if (icon != null && row.Icon.Texture != icon)
             {
-                row.Icon.Texture = icon;
+                TrySetIcon(row, icon);
             }
 
             // 从紧凑模式切回来、数值又恰好没变时，把显隐与文本补回来。
@@ -1295,7 +1390,7 @@ public partial class BlockPreviewPanel : Control
 
         if (icon != null)
         {
-            row.Icon.Texture = icon;
+            TrySetIcon(row, icon);
         }
 
         if (!visible)
@@ -1415,7 +1510,7 @@ public partial class BlockPreviewPanel : Control
     {
         return new TextureRect
         {
-            Texture = texture,
+            Texture = SafeTexture(texture),
             ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
             StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
             CustomMinimumSize = new Vector2(28, 28),
