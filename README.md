@@ -103,7 +103,7 @@ cd ..
 
 ## 兼容性
 
-- 游戏版本 `min_game_version: 0.113.0`，Early Access 期游戏更新可能导致失效，会尽量跟进
+- 游戏版本 `min_game_version: 0.115.0`，Early Access 期游戏更新可能导致失效，会尽量跟进
 - 与其他 UI 类 mod 无冲突；联机时所有玩家需使用相同 mod 集合与版本
 
 ## 许可

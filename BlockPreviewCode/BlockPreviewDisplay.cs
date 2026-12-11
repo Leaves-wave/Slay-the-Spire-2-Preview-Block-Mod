@@ -4987,7 +4987,7 @@ public static class BlockPreviewDisplay
 
     // ---------- 旋律状态缓存 ----------
     // 性能要求：拖牌选目标期间**不能每帧扫历史**。
-    // `MelodyCmd.PlayedXxxThisTurn` 每次都是 O(历史条目) 的 LINQ 全扫，
+    // `MelodyCmd.HasXxxMelody` 每次都是 O(历史条目) 的 LINQ 全扫，
     // 一帧调 4~7 次在长战斗里会明显掉帧（用户实测反馈）。
     // 这里按「玩家 + 回合签名 + 历史条目数」缓存：只有打出牌（历史增长）或换回合才重算。
 
@@ -5028,9 +5028,14 @@ public static class BlockPreviewDisplay
         try
         {
 #if STS2_FOOL
-            result.Wah = MelodyCmd.PlayedWahThisTurn(player);
-            result.Cho = MelodyCmd.PlayedChoThisTurn(player);
-            result.Ki = MelodyCmd.PlayedKiThisTurn(player);
+            // 0.115 起 MelodyCmd 改成「持有旋律」模型（旧的「本回合是否打过 Xxx」系列接口已全部删除）：
+            //   HasXxxMelody = 自最近一次 MelodyCmd.LoseAll（或回合开始）以来持有该旋律。
+            // 语义比「本回合打过」更准：`SteadyCadence` 打出后末尾会 LoseAll，
+            // 之后再打该 tag 的牌会重新算「首次」——歌之路 / 摇篮曲都按这个来。
+            // （缓存键是「回合签名 + 历史条目数」，LoseAll 会写 MelodiesLostEntry，历史增长 → 自动失效）
+            result.Wah = MelodyCmd.HasWahMelody(player);
+            result.Cho = MelodyCmd.HasChoMelody(player);
+            result.Ki = MelodyCmd.HasKiMelody(player);
 #endif
             result.Count = (result.Wah ? 1 : 0) + (result.Cho ? 1 : 0) + (result.Ki ? 1 : 0);
         }
@@ -5218,9 +5223,10 @@ public static class BlockPreviewDisplay
     /// <summary>
     /// 歌之路（`SongPathPower`）：本回合**第一张**带 `CardTag.Cho` 的牌打出时获得格挡。
     ///
-    /// 游戏判据是 `MelodyCmd.IsFirstPlayThisTurn(cardPlay, Cho)`；
-    /// 预览时这张牌还没开始播放，所以等价于「本回合还没打过 Cho 牌」。
-    /// 重放（replayPlays &gt; 1）时只有第一次算——第一次就是这回合的第一张。
+    /// 游戏判据是 `MelodyCmd.IsFirstPlayOfMelody(cardPlay, Cho)`（0.115 改名）；
+    /// 它在内部走 `HasChoMelody` 的同一套 Walk（自最近一次 LoseAll / 回合开始累积），
+    /// 所以预览时「这张牌还没开始播放」等价于「当前没持有 Cho 旋律」= `!melody.Cho`。
+    /// 重放（replayPlays &gt; 1）时只有第一次算——第一次就是本段的第一次 Cho。
     /// </summary>
     private static int GetSongPathBlock(CardModel card, Creature? creature, out Texture2D? icon)
     {
@@ -5270,13 +5276,15 @@ public static class BlockPreviewDisplay
     /// <summary>
     /// 摇篮曲（`LullabyPower`）：本回合集齐**哇/啾/叽三种旋律**时获得一次格挡。
     ///
-    /// 游戏在 `AfterCardPlayed` 里判「三种齐 且 本回合未触发」。
+    /// 游戏（0.115）在 `AfterCardPlayed` 里判 `MelodyCmd.AllMelodiesCompletion(cardPlay)`：
+    /// 本段播放后三齐 → 返回「本回合第几次三齐」，且该次 completion 未被支付过 → 给格挡。
     /// 预览时把这张牌自己的标签也算进"打出后"的状态：
     ///   - 打完后三种齐（当前已有 2 种 + 这张牌补上最后一种）
-    ///   - 且当前还没齐（`MelodiesThisTurn &lt; 3`）——
-    ///     一旦齐了就会立刻触发并把 `_proccdThisTurn` 置 true（该字段 private，无法直接读，
-    ///     但"当前已齐"与"已触发过"等价：补齐的那一刻就触发了；
-    ///     刚获得 Lullaby 时 `AfterApplied` 也会把标志置 true）
+    ///   - 且当前还没齐（`MelodyCount &lt; 3`）——
+    ///     三齐必然发生在某次 `AfterCardPlayed`，那一次就支付了该 completion，
+    ///     所以「当前已齐」≡「该 completion 已支付」；
+    ///     刚获得 Lullaby 时 `AfterApplied` 也会把当前 completion 记进 paidCompletions。
+    /// </summary>
     /// </summary>
     private static int GetLullabyBlock(CardModel card, Creature? creature, out Texture2D? icon)
     {
@@ -8373,6 +8381,20 @@ public static class BlockPreviewDisplay
         else if (card is ChoLimbs)
         {
             gain *= 2;
+        }
+        // 谐波护盾（HarmonicShield，0.115 起）：`BlockVar` 只是**单次**值，
+        // 实际 GainBlock 次数 = `CalculatedBlockGains` = CalculationBase(1) + CalculationExtra(1) × MelodyCount，
+        // 也就是「1 + 旋律数」次（没有旋律也保底 1 次）。
+        // 卡面只显示单次值 → 不乘次数就会少算 (1+旋律数) 倍。
+        // ⚠️ 它自己**不带**旋律 tag（0.115 源码里没有 CanonicalTags），
+        //    所以直接读「当前」旋律数即可，不用把这张牌的标签算进去。
+        else if (card is HarmonicShield)
+        {
+            int melodyCount = card.Owner != null
+                ? GetMelodyState(card.Owner, card.CombatState).Count
+                : 0;
+
+            gain *= Math.Max(1, 1 + melodyCount);
         }
 
         // 啾 副歌（ChoChorus）：获得 BlockVar 点格挡后，把**手中所有「哇」「叽」牌逐张自动打出**，
