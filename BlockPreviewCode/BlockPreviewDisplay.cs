@@ -34,6 +34,7 @@ using MegaCrit.Sts2.Core.Nodes.Orbs;
 using MegaCrit.Sts2.Core.Nodes.Relics;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.Capstones;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.InspectScreens;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
@@ -743,6 +744,13 @@ public static class BlockPreviewDisplay
     private static long _perfPersistentMaxUs;
     private static long _perfLastFlushTicks;
 
+    // ---- 覆盖层扫描埋点（2026-12-13）----
+    // 目的：确认「按 100ms 时间节流 + 可见性剪枝」之后，单次扫描到底有多贵、走访了多少节点。
+    private static long _perfOverlayCount;
+    private static long _perfOverlayTotalUs;
+    private static long _perfOverlayMaxUs;
+    private static long _perfOverlayNodes;
+
     // ---- 洗牌诊断（2026-11-21）----
     // 目的：把"洗牌那一瞬间 mod 到底花了多少时间"单独抓出来。
     // 洗牌会连发很多次 ContentsChanged，同时 persistent 每帧都在跑，
@@ -902,6 +910,29 @@ public static class BlockPreviewDisplay
     }
 
     /// <summary>
+    /// 记一次覆盖层扫描：耗时 + 走访节点数。
+    ///
+    /// 用途：验证「100ms 时间节流 + 可见性剪枝」是否真的生效 ——
+    /// 扫得频（次数 ≤ 20/秒）、单次便宜（均/峰 &lt; 0.5ms）、节点数远小于全树。
+    /// </summary>
+    private static void PerfRecordOverlay(long us, int nodes)
+    {
+        if (!PerfLogEnabled)
+        {
+            return;
+        }
+
+        _perfOverlayCount++;
+        _perfOverlayTotalUs += us;
+        _perfOverlayNodes += nodes;
+
+        if (us > _perfOverlayMaxUs)
+        {
+            _perfOverlayMaxUs = us;
+        }
+    }
+
+    /// <summary>
     /// 到点了就把这一段的统计汇总成一行打进日志，然后清零。
     ///
     /// 指标：
@@ -963,11 +994,19 @@ public static class BlockPreviewDisplay
             : 0;
         double pileMax = _perfPileRebuildMaxUs / 1000.0;
 
+        double overlayAvg = _perfOverlayCount > 0
+            ? _perfOverlayTotalUs / 1000.0 / _perfOverlayCount
+            : 0;
+        double overlayMax = _perfOverlayMaxUs / 1000.0;
+        double overlayHz = elapsedMs > 0 ? _perfOverlayCount * 1000.0 / elapsedMs : 0;
+        double overlayNodeAvg = _perfOverlayCount > 0 ? (double)_perfOverlayNodes / _perfOverlayCount : 0;
+
         BlockPreviewLog.Perf(
             $"[{MainFile.ModId}] 性能({elapsedMs}ms): "
             + $"refresh {_perfRefreshCount}次({refreshHz:F1}Hz) 均{refreshAvg:F2}ms 峰{refreshMax:F2}ms | "
             + $"persistent {_perfPersistentCount}次 均{persistentAvg:F2}ms 峰{persistentMax:F2}ms | "
             + $"show {_perfShowCount}次 均{showAvg:F2}ms 峰{showMax:F2}ms | "
+            + $"overlay {_perfOverlayCount}次({overlayHz:F1}Hz) 均{overlayAvg:F3}ms 峰{overlayMax:F2}ms 节点均{overlayNodeAvg:F0}个 | "
             + $"快照 命中{_perfSnapHit}/重建{_perfSnapRebuild}({hitRate:F0}%) 重建均{snapAvg:F2}ms 峰{snapMax:F2}ms | "
             + $"节流跳过{_perfTickSkipped}次 | 牌堆重算{_perfPileRebuild}次 均{pileAvg:F2}ms 峰{pileMax:F2}ms | 历史{HistoryEntryCount()}条");
 
@@ -988,6 +1027,10 @@ public static class BlockPreviewDisplay
         _perfPersistentCount = 0;
         _perfPersistentTotalUs = 0;
         _perfPersistentMaxUs = 0;
+        _perfOverlayCount = 0;
+        _perfOverlayTotalUs = 0;
+        _perfOverlayMaxUs = 0;
+        _perfOverlayNodes = 0;
     }
 
     // ==================================================================
@@ -1803,19 +1846,24 @@ public static class BlockPreviewDisplay
         _panel.SetValues(values);
 
         // 临时诊断：确认最终传给面板的值（用来区分"没算出来"和"算了但没显示"）
-        if (values.FrostBlock > 0 || values.TotalBlock > 0
-            || values.IncomingDamage > 0 || values.IncomingUnblockable > 0 || values.IncomingFatal)
-        {
-            string panelDbg = $"面板值: frost={values.FrostBlock} evoke={values.EvokeBlock}"
-                              + $" overflow={values.OverflowBlock} total={values.TotalBlock}"
-                              + $" incoming={values.IncomingDamage} unblockable={values.IncomingUnblockable}"
-                              + $" fatal={values.IncomingFatal}";
+        //
+        // 先比一组 int，值没变就直接跳过 —— 字符串插值在参数求值时就已分配，
+        // 原来 30Hz 下即使日志关着也每帧拼一次（2026-12-13）。
+        var panelSig = (values.FrostBlock, values.EvokeBlock, values.OverflowBlock,
+                        values.TotalBlock, values.IncomingDamage, values.IncomingUnblockable,
+                        values.IncomingFatal);
 
-            if (panelDbg != _lastPanelDbg)
-            {
-                _lastPanelDbg = panelDbg;
-                BlockPreviewLog.Perf($"[诊断] {panelDbg}");
-            }
+        if ((values.FrostBlock > 0 || values.TotalBlock > 0
+             || values.IncomingDamage > 0 || values.IncomingUnblockable > 0 || values.IncomingFatal)
+            && panelSig != _lastPanelSig)
+        {
+            _lastPanelSig = panelSig;
+
+            BlockPreviewLog.Perf(
+                $"[诊断] 面板值: frost={values.FrostBlock} evoke={values.EvokeBlock}"
+                + $" overflow={values.OverflowBlock} total={values.TotalBlock}"
+                + $" incoming={values.IncomingDamage} unblockable={values.IncomingUnblockable}"
+                + $" fatal={values.IncomingFatal}");
         }
         ApplyLayout();
 
@@ -1868,15 +1916,30 @@ public static class BlockPreviewDisplay
         //
         // ⚠️ 选牌界面也不隐藏：变化选牌（怒放/护驾）的叠加层会被
         // `IsFullScreenOverlayVisible` 判成"全屏"，导致面板被藏掉（2026-11-25）。
-        if (frozenSide != CombatSide.Enemy
-            && !IsSelectionActive()
-            && (IsBlockingHoverTipVisible() || IsInspectRelicScreenVisible() || IsFullScreenOverlayVisible()))
+        // 但选牌界面之上打开的查看器（Peek / 牌堆牌组查看 / 地图 / 设置 / 卡牌遗物查看）
+        // 独立于选牌模式，仍须让位（2026-12-15）。
+        // 五个判据各算一次，条件与诊断共用同一批结果。
+        // 原来条件里调 4 次、进入分支后又调 4 次拼日志（共 8 次/刷新），2026-12-13 统一。
+        bool selectionActive = IsSelectionActive();
+        bool hoverTip = !selectionActive && IsBlockingHoverTipVisible();
+        bool inspectRelic = !selectionActive && !hoverTip && IsInspectRelicScreenVisible();
+        bool fullOverlay = !selectionActive && !hoverTip && !inspectRelic && IsFullScreenOverlayVisible();
+        bool viewerPeek = false;
+        // 明确的查看器/Peek 在敌方回合也须让位（用户反馈：敌方回合冻结 -X 后
+        // 打开牌组/牌堆/地图/设置时面板压在它们上面）。旧三判据（悬停提示、
+        // 遗物详情、全屏叠加层）仍在敌方回合抑制，避免临时 UI 把面板误藏。
+        bool blockingViewer = IsBlockingViewerVisible(out viewerPeek);
+
+        if (blockingViewer
+            || (frozenSide != CombatSide.Enemy && !selectionActive && (hoverTip || inspectRelic || fullOverlay)))
         {
-            BlockPreviewLog.Perf(
-                $"[诊断] 让位: tip={IsBlockingHoverTipVisible()}"
-                + $" inspect={IsInspectRelicScreenVisible()}"
-                + $" full={IsFullScreenOverlayVisible()}"
-                + $" select={IsSelectionActive()}");
+            if (PerfLogEnabled)
+            {
+                BlockPreviewLog.Perf(
+                    $"[诊断] 让位: side={frozenSide} tip={hoverTip} inspect={inspectRelic}"
+                    + $" full={fullOverlay} select={selectionActive}"
+                    + $" viewer={blockingViewer} peek={viewerPeek}");
+            }
 
             if (_panel != null && GodotObject.IsInstanceValid(_panel) && _panel.Visible)
             {
@@ -2112,10 +2175,14 @@ public static class BlockPreviewDisplay
             // 结束回合流程一开始就冻结：`CurrentSide` 切到 Enemy 有延迟，
             // 这期间格挡逐段被消耗会让红色数字乱跳（2026-11-25）。
             var combatManager = CombatManager.Instance;
+            // `IsPlayerReadyToEndTurn` 从点击结束回合起一直为 true，直到下一玩家回合开始；
+            // 它补齐 EndingPlayerTurnPhaseOne/Two 与 IsEnemyTurnStarted 之间的空隙，
+            // 避免空隙里重算 GetIncomingDamage 覆盖冻结快照（2026-12-15）。
             bool turnIsEnding = combatManager != null
                 && (combatManager.EndingPlayerTurnPhaseOne
                     || combatManager.EndingPlayerTurnPhaseTwo
-                    || combatManager.IsEnemyTurnStarted);
+                    || combatManager.IsEnemyTurnStarted
+                    || (persistentPlayer != null && combatManager.IsPlayerReadyToEndTurn(persistentPlayer)));
 
             if (turnIsEnding && _frozenIncomingSide == CombatSide.Player)
             {
@@ -2550,16 +2617,17 @@ public static class BlockPreviewDisplay
 
         // 临时诊断：把球推演结果直接打到 godot.log（不受"开启 mod 日志"影响），
         // 用来确认「拖生成冰球的牌时 frostBlock 到底算出来没有」（2026-11-23）。
-        if (frostBlock > 0 || evokeBlock > 0 || overflowBlock > 0)
-        {
-            string orbDbg = $"球推演: frost={frostBlock} evoke={evokeBlock} overflow={overflowBlock}"
-                            + $" plays={totalPlays} card={card?.GetType().Name ?? "null"}";
+        // 2026-12-13：改成先比签名再拼字符串。
+        var orbSig = (frostBlock, evokeBlock, overflowBlock, totalPlays, card?.GetType());
 
-            if (orbDbg != _lastOrbDbg)
-            {
-                _lastOrbDbg = orbDbg;
-                BlockPreviewLog.Perf($"[诊断] {orbDbg}");
-            }
+        if ((frostBlock > 0 || evokeBlock > 0 || overflowBlock > 0)
+            && orbSig != _lastOrbSig)
+        {
+            _lastOrbSig = orbSig;
+
+            BlockPreviewLog.Perf(
+                $"[诊断] 球推演: frost={frostBlock} evoke={evokeBlock} overflow={overflowBlock}"
+                + $" plays={totalPlays} card={card?.GetType().Name ?? "null"}");
         }
 
         // 融入暗影（ShadowmeldPower）：本回合获得的格挡翻倍。
@@ -3007,6 +3075,12 @@ public static class BlockPreviewDisplay
     /// `unblockable` 单独输出「无视格挡的生命流失」（毒）。
     /// 诅咒 `Regret`、灾厄等特殊体系暂不计入。
     /// </summary>
+    /// <summary>
+    /// `GetIncomingDamage` 里传给 `AttackIntent.GetTotalDamage` 的目标列表。
+    /// 只为避免每帧分配而复用；调用处保证「Clear + Add」后立即使用，不跨帧持有。
+    /// </summary>
+    private static readonly List<Creature> _incomingTargets = new();
+
     private static int GetIncomingDamage(
         Creature creature,
         int block,
@@ -3027,7 +3101,15 @@ public static class BlockPreviewDisplay
 
         int attack = 0;
         bool hasAttackIntent = false;
-        var targets = new List<Creature> { creature };
+
+        // 复用同一个列表，避免每帧 new（2026-12-13）。
+        // 依据：`AttackIntent.GetTotalDamage(IEnumerable<Creature>, Creature)` 是**即时计算**、返回 int，
+        // 实现里只遍历参数，不持有引用（0.115 源码 AttackIntent / AbstractIntent 已核对）。
+        // 每次取用前 Clear + Add，保证内容与原来 `new List<Creature> { creature }` 完全一致。
+        _incomingTargets.Clear();
+        _incomingTargets.Add(creature);
+
+        var targets = _incomingTargets;
 
         // 与我一战（FightMe）：打出后目标敌人 +1 力量 → 意图伤害每段 +1
         bool fightMe = card is FightMe;
@@ -7629,7 +7711,13 @@ public static class BlockPreviewDisplay
     ///   goldCablesBlock = 镀金缆线（GoldPlatedCables）让队首球被动多触发一次带来的额外格挡
     /// </summary>
     /// <summary>球推演诊断日志的上一次内容（内容变了才打印，避免每帧刷屏）。</summary>
-    private static string? _lastOrbSimDebug;
+    /// <summary>
+    /// 球推演诊断去重签名（同 <see cref="_lastPanelSig"/> 的思路）：
+    /// 含「卡牌类型引用 + 9 个整数 + 2 个开关」，值没变就不拼字符串。
+    /// </summary>
+    private static (Type? cardType, int plays, int specs, int cap, int orbs, int frost,
+                    int overflow, int evoke, int frostPassive, int consuming,
+                    bool showOverflow, bool showFrost) _lastOrbSimSig;
 
     private static void SimulateOrbs(
         Creature? creature,
@@ -7867,18 +7955,33 @@ public static class BlockPreviewDisplay
         // 诊断：拖"会生成球"的牌时记录一次最终判定数据（内容变了才打，避免刷屏）。
         // 用来核对「容量 / 球数 / 队首是不是冰球 / 溢出值」到底对不对。
         // 日志：%APPDATA%\SlayTheSpire2\BlockPreviewLogs\Block Preview mod_Orb_*.log
+        // 2026-12-13：先比签名（含 LINQ 统计出的冰球数），变了才拼字符串。
         if (specs.Count > 0)
         {
-            string dbg = $"card={card?.GetType().Name ?? "null"} plays={totalPlays} spec={specs.Count} "
-                         + $"cap={capacity} orbs={orbs.Count} frost={orbs.Count(o => o.IsFrost)} "
-                         + $"overflow={overflowBlock} evoke={evokeBlock} frostPassive={frostBlock} "
-                         + $"consuming={consumingShadow?.Amount ?? 0} "
-                         + $"showOverflow={BlockPreviewConfig.ShowOverflow} showFrost={BlockPreviewConfig.ShowFrost}";
+            int frostCount = 0;
 
-            if (dbg != _lastOrbSimDebug)
+            foreach (var o in orbs)
             {
-                _lastOrbSimDebug = dbg;
-                BlockPreviewLog.Orb(dbg);
+                if (o.IsFrost)
+                {
+                    frostCount++;
+                }
+            }
+
+            var sig = (card?.GetType(), totalPlays, specs.Count, capacity, orbs.Count, frostCount,
+                       overflowBlock, evokeBlock, frostBlock, consumingShadow?.Amount ?? 0,
+                       BlockPreviewConfig.ShowOverflow, BlockPreviewConfig.ShowFrost);
+
+            if (sig != _lastOrbSimSig)
+            {
+                _lastOrbSimSig = sig;
+
+                BlockPreviewLog.Orb(
+                    $"card={card?.GetType().Name ?? "null"} plays={totalPlays} spec={specs.Count} "
+                    + $"cap={capacity} orbs={orbs.Count} frost={frostCount} "
+                    + $"overflow={overflowBlock} evoke={evokeBlock} frostPassive={frostBlock} "
+                    + $"consuming={consumingShadow?.Amount ?? 0} "
+                    + $"showOverflow={BlockPreviewConfig.ShowOverflow} showFrost={BlockPreviewConfig.ShowFrost}");
             }
         }
     }
@@ -8520,8 +8623,14 @@ public static class BlockPreviewDisplay
     private static string _lastLayoutMode = string.Empty;
 
     private static string _lastTipHitDesc = string.Empty;
-    private static string _lastOrbDbg = string.Empty;
-    private static string _lastPanelDbg = string.Empty;
+    /// <summary>
+    /// 诊断日志去重签名：**先比值再拼字符串**。
+    /// 原来存的是拼好的字符串，但字符串在调用前就已分配，30Hz 下等于每帧都在做插值（2026-12-13）。
+    /// </summary>
+    private static (int frost, int evoke, int overflow, int total, int incoming, int unblockable, bool fatal) _lastPanelSig;
+
+    /// <summary>球推演诊断去重的签名（见 <see cref="_lastPanelSig"/>）。</summary>
+    private static (int frost, int evoke, int overflow, int plays, Type? cardType) _lastOrbSig;
 
     // 只冻结红色受伤数字（-X）：玩家回合实时更新，进入敌人回合后定格，不再随格挡消耗跳动
     private static int _frozenIncoming;
@@ -8638,39 +8747,65 @@ public static class BlockPreviewDisplay
     //
     // 游戏所有选牌界面都实现 ICardSelectionScreen（奖励选牌 / 战斗牌堆选牌 /
     // 选择一张牌 / 净化…），用它在场景树里找「可见的那一个」比只看
-    // NPlayerHand.CurrentMode 可靠。遍历整棵树偏贵，所以每 10 帧才查一次。
-    private static long _overlayScanFrame = -1;
+    // NPlayerHand.CurrentMode 可靠。遍历整棵树偏贵，所以要节流。
+    //
+    // ⚠️ 2026-12-13：节流从「每 10 帧」改成「每 100ms」。
+    //   原实现用 `Engine.GetProcessFrames()`，而游戏帧率上限是 500FPS ——
+    //   10 帧只有 20ms，等于 50Hz 全树扫描，帧率越高扫得越密。
+    //   这与 性能优化.md 3.2 记过的「按帧节流失控」是同一个坑，当年只修了 refresh。
+    //   改按时间后任何帧率下都稳定在 10Hz；面板让位最多延迟 100ms（可接受）。
+    private const double OverlayScanIntervalMs = 100.0;
+
+    private static readonly long MinOverlayScanTicks =
+        (long)(OverlayScanIntervalMs * (Stopwatch.Frequency / 1000.0));
+
+    private static long _lastOverlayScanTicks;
+
+    /// <summary>上一次扫描实际走访的节点数（性能埋点用）。</summary>
+    private static int _overlayScanNodes;
+
     private static bool _cardSelectVisible;
     private static bool _inspectRelicVisible;
     private static bool _fullScreenVisible;
 
+    /// <summary>选牌界面之上打开的查看器（牌堆/牌组/地图/设置/卡牌遗物，2026-12-15）。</summary>
+    private static bool _viewerVisible;
+
+    /// <summary>任意可见的 NPeekButton 正处在 IsPeeking（查看全部手牌，2026-12-15）。</summary>
+    private static bool _peekVisible;
+
     /// <summary>
-    /// 每 10 帧扫一次场景树，识别两类覆盖层：
+    /// 每 100ms 扫一次场景树，识别两类覆盖层：
     ///   · `NInspectRelicScreen` —— **点开某个遗物**的查看界面（面板要整个隐藏）
     ///   · `ICardSelectionScreen` / `IOverlayScreen` —— 选牌 / 选遗物界面（面板挪到左下角）
-    /// 遍历整棵树偏贵，所以按帧节流。
+    /// 遍历整棵树偏贵，所以按**时间**节流（见上面的说明，不要再改回按帧）。
     /// </summary>
     private static void ScanOverlaysIfDue()
     {
         try
         {
-            long frame = (long)Engine.GetProcessFrames();
+            long now = Stopwatch.GetTimestamp();
 
-            if (_overlayScanFrame >= 0 && frame - _overlayScanFrame < 10)
+            if (_lastOverlayScanTicks > 0 && now - _lastOverlayScanTicks < MinOverlayScanTicks)
             {
                 return;
             }
 
-            _overlayScanFrame = frame;
+            _lastOverlayScanTicks = now;
             _cardSelectVisible = false;
             _inspectRelicVisible = false;
             _fullScreenVisible = false;
+            _viewerVisible = false;
+            _peekVisible = false;
+            _overlayScanNodes = 0;
 
             var root = _playerBar?.GetTree()?.Root;
 
             if (root != null)
             {
+                long start = Stopwatch.GetTimestamp();
                 ScanOverlayNode(root);
+                PerfRecordOverlay(PerfToUs(Stopwatch.GetTimestamp() - start), _overlayScanNodes);
             }
         }
         catch
@@ -8681,38 +8816,69 @@ public static class BlockPreviewDisplay
 
     private static void ScanOverlayNode(Node node)
     {
-        if (node is CanvasItem item && item.IsVisibleInTree())
+        // 剪枝：不可见的子树整棵跳过。
+        //
+        // Godot 的可见性沿树继承（`IsVisibleInTree` 自带祖先判断），
+        // 祖先不可见时子节点必然不可见，里面的覆盖层界面也不该让位。
+        // 战斗场景常驻上千节点、绝大多数 UI 是隐藏的，
+        // 剪枝后单次扫描通常只剩几十个节点（2026-12-13）。
+        if (node is CanvasItem item && !item.IsVisibleInTree())
         {
-            if (node is NInspectRelicScreen)
-            {
-                // 「点开某个遗物」的详情界面：面板整个让位
-                _inspectRelicVisible = true;
-                LogOverlayFound(node);
-            }
-            else if (node is NDeckViewScreen or NInspectCardScreen or NMapScreen or NSettingsScreen
-                     or NCardPileScreen or NCombatPileCardSelectScreen)
-            {
-                // 牌组查看 / 单卡查看 / 地图 / 设置 / 牌堆浏览 / 牌堆选牌：全屏界面，面板整个让位
-                _fullScreenVisible = true;
-                LogOverlayFound(node);
-            }
-            else if (node is NRunSubmenuStack submenu && submenu.SubmenusOpen)
-            {
-                // ESC 打开的运行时子菜单（暂停 / 设置 / 放弃…）：有子菜单压栈就让位
-                _fullScreenVisible = true;
-                LogOverlayFound(node);
-            }
-            else if (node is IOverlayScreen || HasCardSelectionInterface(node))
-            {
-                // 选牌 / 选遗物界面：面板保留，但挪到屏幕左下角
-                _cardSelectVisible = true;
-                LogOverlayFound(node);
-            }
+            return;
         }
 
-        foreach (var child in node.GetChildren())
+        _overlayScanNodes++;
+
+        if (node is NInspectRelicScreen)
         {
-            ScanOverlayNode(child);
+            // 「点开某个遗物」的详情界面：面板整个让位
+            _inspectRelicVisible = true;
+            _viewerVisible = true;
+            LogOverlayFound(node);
+        }
+        else if (node is NDeckViewScreen or NInspectCardScreen or NMapScreen or NSettingsScreen
+                 or NCardPileScreen)
+        {
+            // 牌组查看 / 单卡查看 / 地图 / 设置 / 牌堆浏览：全屏查看器，选牌期间也让位（2026-12-15）
+            _viewerVisible = true;
+            _fullScreenVisible = true;
+            LogOverlayFound(node);
+        }
+        else if (node is NCombatPileCardSelectScreen)
+        {
+            // 从牌堆选牌：选牌界面本身，不算查看器；保留旧的全屏行为（2026-12-15）
+            _fullScreenVisible = true;
+            LogOverlayFound(node);
+        }
+        else if (node is NRunSubmenuStack submenu && submenu.SubmenusOpen)
+        {
+            // ESC 打开的运行时子菜单（暂停 / 设置 / 放弃…）：有子菜单压栈就让位
+            _viewerVisible = true;
+            _fullScreenVisible = true;
+            LogOverlayFound(node);
+        }
+        else if (node is IOverlayScreen || HasCardSelectionInterface(node))
+        {
+            // 选牌 / 选遗物界面：面板保留，但挪到屏幕左下角
+            _cardSelectVisible = true;
+            LogOverlayFound(node);
+        }
+
+        if (node is NPeekButton peekButton && peekButton.IsPeeking)
+        {
+            // 手牌 / 网格选牌界面上的「查看全部手牌」：盖住面板，必须让位（2026-12-15）
+            _peekVisible = true;
+            LogOverlayFound(node);
+        }
+
+        // ⚠️ 不要改回 `foreach (var child in node.GetChildren())`：
+        //    `GetChildren()` 每次都分配一个 Godot.Collections.Array<Node>，
+        //    全树扫描时就是成百上千次分配（2026-12-13）。
+        int childCount = node.GetChildCount();
+
+        for (int i = 0; i < childCount; i++)
+        {
+            ScanOverlayNode(node.GetChild(i));
         }
     }
 
@@ -8758,6 +8924,57 @@ public static class BlockPreviewDisplay
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// 选牌界面之上是否打开了「查看器」（Peek / 牌堆牌组查看 / 地图 / 设置 / 卡牌与遗物查看）。
+    /// 选牌界面本身（ICardSelectionScreen / IOverlayScreen）不算查看器，不能被这里判掉。
+    /// </summary>
+    /// <param name="peekVisible">诊断用：是否有可见的 Peek 正处在查看状态。</param>
+    private static bool IsBlockingViewerVisible(out bool peekVisible)
+    {
+        peekVisible = false;
+
+        try
+        {
+            // 牌组查看 / 牌堆浏览 / 单卡查看 / capstone 子菜单：游戏自己的权威状态。
+            if (NCapstoneContainer.Instance?.InUse == true)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            if (NMapScreen.Instance?.IsOpen == true)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            // 手牌选择（SimpleSelect / UpgradeSelect）时的「查看全部手牌」。
+            if (NCombatRoom.Instance?.Ui?.Hand?.PeekButton?.IsPeeking == true)
+            {
+                peekVisible = true;
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        // 设置 / 子菜单等界面类型只能靠 100ms 节流的场景树扫描（2026-12-15）。
+        ScanOverlaysIfDue();
+        peekVisible = _peekVisible;
+        return _viewerVisible || _peekVisible;
     }
 
     private static string _lastOverlayDesc = string.Empty;
@@ -8943,7 +9160,7 @@ public static class BlockPreviewDisplay
         if (_panel.IsDragging)
         {
             float dragScale = (float)BlockPreviewConfig.Scale;
-            _panel.Scale = new Vector2(dragScale, dragScale);
+            TryApplyPanelScale(new Vector2(dragScale, dragScale));
             return;
         }
 
@@ -8975,9 +9192,9 @@ public static class BlockPreviewDisplay
                 pos = new Vector2(40f, Math.Max(0f, viewport.Y - 220f));
             }
 
-            _panel.Position = pos;
+            TryApplyPanelPosition(pos);
         }
-        else if (IsCardSelectScreenVisible())
+        else if (cardSelect)
         {
             // 选牌 / 选遗物等二级界面：卡牌与遗物占据屏幕中央，
             // 而血条可能被 Boss 挪到中央——所以面板不再跟随血条，
@@ -8993,15 +9210,51 @@ public static class BlockPreviewDisplay
                 0f,
                 Math.Max(0f, viewport.Y - 60f));
 
-            _panel.GlobalPosition = new Vector2(x, y);
+            var pos = new Vector2(x, y);
+
+            // 值没变就不写回：Godot 的 setter 会走 native 并触发 transform 通知（2026-12-13）
+            if (_panel.GlobalPosition != pos)
+            {
+                _panel.GlobalPosition = pos;
+            }
         }
         else
         {
-            _panel.Position = GetAnchor() + GetEffectiveOffset();
+            TryApplyPanelPosition(GetAnchor() + GetEffectiveOffset());
         }
 
         float scale = (float)BlockPreviewConfig.Scale;
-        _panel.Scale = new Vector2(scale, scale);
+        TryApplyPanelScale(new Vector2(scale, scale));
+    }
+
+    /// <summary>
+    /// 把面板位置写回期望值，**值没变就跳过**。
+    ///
+    /// 30Hz × 每帧无条件赋值会让 Godot 每次都走 native setter + transform 通知，
+    /// 而绝大多数帧的位置其实是同一个值（2026-12-13）。
+    ///
+    /// ⚠️ 判据用**面板当前值**而不是「上次写了什么」：面板可能被游戏内部挪过、
+    ///    也可能因为 `PinToScreen` 切换被重建，用静态缓存会失同步、导致位置再也拉不回来。
+    /// </summary>
+    private static void TryApplyPanelPosition(Vector2 pos)
+    {
+        if (_panel == null || _panel.Position == pos)
+        {
+            return;
+        }
+
+        _panel.Position = pos;
+    }
+
+    /// <summary>同 <see cref="TryApplyPanelPosition"/>，用于缩放。</summary>
+    private static void TryApplyPanelScale(Vector2 scale)
+    {
+        if (_panel == null || _panel.Scale == scale)
+        {
+            return;
+        }
+
+        _panel.Scale = scale;
     }
 
     /// <summary>
